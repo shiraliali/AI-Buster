@@ -42,13 +42,14 @@ function TokenizePhp(string $source, bool $tagged): array
         }
 
         $phpOnly = $phpOnly || in_array($type, $phpOnlyTokens, true);
+        $literal = $type === T_CONSTANT_ENCAPSED_STRING ? $value : null;
         if ($type === T_START_HEREDOC || ($type === null && ($value === '"' || $value === '`'))) {
             $literalEnd = $type === T_START_HEREDOC ? T_END_HEREDOC : $value;
             $value = '<literal>';
         } elseif ($type === T_CONSTANT_ENCAPSED_STRING) {
             $value = '<literal>';
         }
-        $tokens[] = [$value, $startLine];
+        $tokens[] = [$value, $startLine, $literal];
     }
 
     return ['tokens' => $tokens, 'comments' => $comments, 'php_only' => $phpOnly];

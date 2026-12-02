@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/tokenize.func.php';
+require_once __DIR__ . '/style.func.php';
 
 const AI_BUSTER_MAX_BYTES = 131072;
 const AI_BUSTER_MIN_TOKENS = 24;
@@ -91,16 +92,82 @@ function HasPhpVariableAssignment(array $tokens): bool
     return false;
 }
 
-function CodeEvidence(array $comments, int $lineOffset): array
+function CodeTokenClues(array $tokens, int $lineOffset): array
+{
+    $placeholderLines = [];
+    $repeatedCallLines = [];
+    $previousCall = null;
+    $previousLine = 0;
+    $lineTokens = [];
+    $line = $tokens[0][1] ?? 0;
+
+    foreach ($tokens as [$value, $tokenLine, $literal]) {
+        if ($literal !== null && preg_match('/^[\'"](?:YOUR_(?:API_KEY|ACCESS_TOKEN|CLIENT_ID|ENDPOINT|URL)|REPLACE_ME)[\'"]$/D', $literal)) {
+            $placeholderLines[] = $tokenLine + $lineOffset;
+        }
+
+        if ($tokenLine !== $line) {
+            $call = SingleLineCall($lineTokens);
+            if ($call !== null && $call === $previousCall && $line === $previousLine + 1) {
+                $repeatedCallLines[] = $previousLine + $lineOffset;
+                $repeatedCallLines[] = $line + $lineOffset;
+            }
+            $previousCall = $call;
+            $previousLine = $line;
+            $line = $tokenLine;
+            $lineTokens = [];
+        }
+        $lineTokens[] = [$value, $literal];
+    }
+
+    if ($previousCall !== null && $line === $previousLine + 1 && SingleLineCall($lineTokens) === $previousCall) {
+        $repeatedCallLines[] = $previousLine + $lineOffset;
+        $repeatedCallLines[] = $line + $lineOffset;
+    }
+
+    return ['placeholder_literals' => $placeholderLines, 'repeated_calls' => $repeatedCallLines];
+}
+
+function SingleLineCall(array $tokens): ?array
+{
+    $values = array_column($tokens, 0);
+    if (count($values) < 6 || array_slice($values, -2) !== [')', ';']
+        || count(array_keys($values, ';', true)) !== 1) {
+        return null;
+    }
+
+    $opening = array_search('(', $values, true);
+    if ($opening === false || !preg_match('/^\$?[\p{L}_$][\p{L}\p{N}_$]*(?: (?:\.|->|::) [\p{L}_$][\p{L}\p{N}_$]*)+$/uD', implode(' ', array_slice($values, 0, $opening)))) {
+        return null;
+    }
+
+    foreach ($tokens as [$value, $literal]) {
+        if ($value === '<literal>' && $literal === null) {
+            return null;
+        }
+    }
+
+    return $tokens;
+}
+
+function CodeEvidence(array $code, int $lineOffset): array
 {
     $matches = [
         'ai_attribution' => [],
         'usage_instructions' => [],
         'explanatory_comments' => [],
         'placeholder_comments' => [],
+        'restated_parameters' => [],
+        'header_walkthrough' => [],
     ];
+    $responseCodes = null;
 
-    foreach ($comments as [$comment, $startLine]) {
+    foreach ($code['comments'] as [$comment, $startLine]) {
+        array_push($matches['restated_parameters'], ...RestatedParameterLines($comment, $startLine + $lineOffset));
+        if ($startLine < $code['tokens'][0][1] && str_starts_with($comment, '/*')) {
+            $responseCodes ??= HttpResponseCodes($code['tokens']);
+            array_push($matches['header_walkthrough'], ...HeaderWalkthroughLines($comment, $startLine + $lineOffset, $responseCodes));
+        }
         foreach (explode("\n", $comment) as $index => $line) {
             $lineNumber = $startLine + $index + $lineOffset;
             $line = trim($line, " \t/*#");
@@ -116,11 +183,18 @@ function CodeEvidence(array $comments, int $lineOffset): array
         }
     }
 
+    $matches['parallel_fallbacks'] = ParallelFallbackLines($code['tokens'], $lineOffset);
+    $matches += CodeTokenClues($code['tokens'], $lineOffset);
     $rules = [
         'ai_attribution' => [1, 65, 'A comment attributes the code to an AI tool.'],
         'usage_instructions' => [1, 18, 'Comments give instructions for adapting the snippet.'],
         'explanatory_comments' => [2, 20, 'Multiple comments explain the code as a walkthrough.'],
         'placeholder_comments' => [1, 12, 'A comment leaves part of the implementation as a placeholder.'],
+        'placeholder_literals' => [1, 8, 'The code contains a template placeholder value.'],
+        'repeated_calls' => [2, 8, 'Two adjacent lines repeat the same call.'],
+        'restated_parameters' => [1, 24, 'Documentation paraphrases a parameter name and uses a generic return description.'],
+        'header_walkthrough' => [1, 32, 'The file header walks through several HTTP outcomes also present in the code.'],
+        'parallel_fallbacks' => [2, 32, 'Adjacent assignments apply the same validation or fallback pattern to one input.'],
     ];
 
     $evidence = [];
@@ -226,15 +300,13 @@ function AnalyzeCode(mixed $source): array
         return InconclusiveCode('insufficient_code', 'The snippet is too short to assess.', $language);
     }
 
-    $evidence = CodeEvidence($code['comments'], $lineOffset);
-    if ($evidence === []) {
-        return InconclusiveCode('no_signals', 'The snippet contains too little evidence to assess AI involvement.', $language);
-    }
-
+    $evidence = CodeEvidence($code, $lineOffset);
     $score = min(100, array_sum(array_column($evidence, 'points')));
-    $message = $score >= AI_BUSTER_ELEVATED_SCORE
-        ? 'The snippet contains elevated AI-generation signals.'
-        : 'The snippet contains limited AI-generation signals.';
+    $message = match (true) {
+        $score === 0 => 'No AI-generation clues matched. Authorship is undetermined.',
+        $score >= AI_BUSTER_ELEVATED_SCORE => 'The snippet has several clues consistent with generated code. Authorship is undetermined.',
+        default => 'The snippet contains weak AI-generation clues. Authorship is undetermined.',
+    };
 
     return [
         'analyze_result' => $message,
