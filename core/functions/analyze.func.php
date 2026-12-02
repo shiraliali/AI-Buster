@@ -1,94 +1,247 @@
 <?php
-foreach (glob($_SERVER['DOCUMENT_ROOT'] . '/core/modules/*.php') as $module) {
-    require($module);
-}
-require_once('generateMessage.func.php');
-header("content-type: application/json");
 
+require_once __DIR__ . '/tokenize.func.php';
 
-function DetectCode($data)
+const AI_BUSTER_MAX_BYTES = 131072;
+const AI_BUSTER_MIN_TOKENS = 24;
+const AI_BUSTER_ELEVATED_SCORE = 60;
+
+function InconclusiveCode(string $reason, string $message, ?string $language = null): array
 {
-    if (preg_match(CODEDETECTION, $data)) {
+    return [
+        'analyze_result' => $message,
+        'analyze_score' => 'NA/100',
+        'status' => 'inconclusive',
+        'language' => $language,
+        'reason' => $reason,
+        'evidence' => [],
+    ];
+}
 
-        return true;
+function BrowserJavaScriptMarkers(array $tokens): array
+{
+    $browser = false;
+    $node = false;
+    $globals = ['document', 'window', 'navigator', 'localStorage', 'sessionStorage', 'history',
+        'location', 'customElements', 'HTMLElement'];
+    $browserCalls = ['alert', 'addEventListener', 'removeEventListener', 'requestAnimationFrame',
+        'fetch', 'XMLHttpRequest', 'MutationObserver', 'IntersectionObserver', '$', 'jQuery'];
+
+    foreach ($tokens as $index => [$value, $line, $literal]) {
+        $previous = $tokens[$index - 1][0] ?? null;
+        $previousLine = $tokens[$index - 1][1] ?? $line;
+        $next = $tokens[$index + 1][0] ?? null;
+        $second = $tokens[$index + 2][0] ?? null;
+        if ($literal !== null && substr($literal, 1, 5) === 'node:'
+            && (in_array($previous, ['import', 'from'], true)
+                || ($previous === '(' && in_array($tokens[$index - 2][0] ?? null, ['import', 'require'], true)))) {
+            $node = true;
+        }
+
+        if (in_array($previous, ['.', '?.'], true)) {
+            continue;
+        }
+        $requirePath = $tokens[$index + 2][2] ?? null;
+        if (($value === 'require' && $next === '(' && $requirePath !== null && !preg_match('/\.php[\'"]$/i', $requirePath))
+            || ($value === 'module' && $next === '.' && $second === 'exports')
+            || ($value === 'exports' && in_array($next, ['.', '['], true))
+            || ($value === 'process' && $next === '.' && in_array($second, ['env', 'argv', 'exit', 'cwd', 'nextTick'], true))
+            || in_array($value, ['__dirname', '__filename'], true)) {
+            $node = true;
+        }
+
+        $statementStart = $previous === null || $previousLine < $line
+            || in_array($previous, [';', '{', '}', '(', ')', 'export', 'default'], true);
+        $expressionStart = $statementStart
+            || in_array($previous, ['=', '=>', '[', ':', ',', 'return', 'await', 'async', '!', '?', '&&', '||', '??', 'new'], true);
+
+        if ($value === '=>' && $previous !== null && $next !== null) {
+            $browser = true;
+        } elseif ($statementStart && in_array($value, ['const', 'let', 'var'], true)) {
+            $browser = $browser || in_array($next, ['{', '['], true)
+                || ($next !== null && preg_match('/^[\p{L}\p{Nl}_$]/u', $next)
+                    && (in_array($second, ['=', ';', ',', 'of', 'in', ')'], true)
+                        || ($tokens[$index + 2][1] ?? PHP_INT_MAX) > $line));
+        } elseif ($expressionStart && $value === 'function') {
+            $browser = $browser || $next === '(' || $second === '('
+                || ($next === '*' && ($tokens[$index + 3][0] ?? null) === '(');
+        } elseif ($expressionStart && $value === 'class') {
+            $browser = $browser || in_array($next, ['{', 'extends'], true) || in_array($second, ['{', 'extends'], true);
+        } elseif ($expressionStart && (($value === 'import' && in_array($next, ['{', '(', '*', '<literal>'], true))
+            || ($value === 'import' && $second === 'from')
+            || ($value === 'export' && in_array($next, ['default', '{', '*'], true)))) {
+            $browser = true;
+        } elseif ($expressionStart && ((in_array($value, $globals, true) && in_array($next, ['.', '?.', '['], true))
+            || (in_array($value, $browserCalls, true) && $next === '('))) {
+            $browser = true;
+        }
     }
+
+    return [$browser, $node];
+}
+
+function HasPhpVariableAssignment(array $tokens): bool
+{
+    foreach ($tokens as $index => [$value]) {
+        if (str_starts_with($value, '$') && ($tokens[$index + 1][0] ?? null) === '=') {
+            return true;
+        }
+    }
+
     return false;
 }
 
-
-
-function MessureDensity($data)
+function CodeEvidence(array $comments, int $lineOffset): array
 {
+    $matches = [
+        'ai_attribution' => [],
+        'usage_instructions' => [],
+        'explanatory_comments' => [],
+        'placeholder_comments' => [],
+    ];
 
-    $promptLength = strlen($data);
+    foreach ($comments as [$comment, $startLine]) {
+        foreach (explode("\n", $comment) as $index => $line) {
+            $lineNumber = $startLine + $index + $lineOffset;
+            $line = trim($line, " \t/*#");
+            if (preg_match('/^(?:(?:this )?(?:code|snippet|function|script) (?:was |is )?)?(?:generated|written|created|produced) (?:in part )?(?:by|with|using) (?:an? )?(?:AI(?: assistant| model)?|ChatGPT|GitHub Copilot|Claude|Gemini|OpenAI)\b/i', $line)) {
+                $matches['ai_attribution'][] = $lineNumber;
+            } elseif (preg_match("/^(?:here(?:'s| is) (?:an? |the |how )|you can (?:replace|modify|adjust|change|customize)\b|(?:replace|adjust|change|customize) .+ (?:as needed|for your (?:own )?(?:use|project|application))\b)/i", $line)) {
+                $matches['usage_instructions'][] = $lineNumber;
+            } elseif (preg_match('/^(?:(?:this|the) (?:function|code|script|method) (?:will|is designed to)\b|step\s+[0-9]+\s*[:.)-])/i', $line)) {
+                $matches['explanatory_comments'][] = $lineNumber;
+            } elseif (preg_match('/^(?:your (?:code|logic|implementation) (?:goes )?here|(?:add|insert|implement) your (?:own )?(?:code|logic|implementation) here|placeholder for)\b/i', $line)) {
+                $matches['placeholder_comments'][] = $lineNumber;
+            }
+        }
+    }
 
-    $density = $promptLength * DENSITY;
+    $rules = [
+        'ai_attribution' => [1, 65, 'A comment attributes the code to an AI tool.'],
+        'usage_instructions' => [1, 18, 'Comments give instructions for adapting the snippet.'],
+        'explanatory_comments' => [2, 20, 'Multiple comments explain the code as a walkthrough.'],
+        'placeholder_comments' => [1, 12, 'A comment leaves part of the implementation as a placeholder.'],
+    ];
 
-    return $density;
+    $evidence = [];
+    foreach ($rules as $id => [$minimum, $points, $summary]) {
+        $lines = array_values(array_unique($matches[$id]));
+        if (count($lines) < $minimum) {
+            continue;
+        }
+        if ($id === 'usage_instructions' && count($lines) > 1) {
+            $points = 32;
+        }
+
+        $evidence[] = [
+            'id' => $id,
+            'summary' => $summary,
+            'points' => $points,
+            'lines' => array_slice($lines, 0, 3),
+        ];
+    }
+
+    usort($evidence, static fn (array $first, array $second): int => $second['points'] <=> $first['points']);
+    return $evidence;
 }
 
-
-
-
-function MessureSpaghetti($data)
+function AnalyzeCode(mixed $source): array
 {
-    $spaceHunt = preg_replace(SPACEHUNT, ' ', $data);
-    $spaggetiLength = strlen($spaceHunt);
-
-    $messureSause = $spaggetiLength * 0.005;
-
-    return $messureSause;
-}
-
-
-function MessureFoolness($data)
-{
-
-    if (!DetectCode($data)) {
-        echo json_encode(array("analyze_result" => GenerateResultMessage(1), "analyze_score" => "NA/100"));
-        exit;
+    if (!is_string($source) || $source === '') {
+        return InconclusiveCode('invalid_input', 'Submit PHP or browser JavaScript code to analyze.');
+    }
+    if (strlen($source) > AI_BUSTER_MAX_BYTES) {
+        return InconclusiveCode('too_large', 'Submit up to 128 KiB of code.');
+    }
+    if (!preg_match('//u', $source) || str_contains($source, "\0")) {
+        return InconclusiveCode('invalid_input', 'Submit UTF-8 encoded code.');
     }
 
-    if (strlen($data) < 30) {
-        echo json_encode(array("analyze_result" => GenerateResultMessage(2), "analyze_score" => "0/100"));
-        exit;
+    $source = str_replace(["\r\n", "\r"], "\n", $source);
+    if (str_starts_with($source, "\xEF\xBB\xBF")) {
+        $source = substr($source, 3);
     }
 
-    $density = MessureDensity($data);
+    $lineOffset = 0;
+    $hint = null;
+    if (preg_match('/\A(\s*)```([\w+-]*)[^\S\n]*\n(.*?)\n[ \t]*```\s*\z/s', $source, $fence)) {
+        $hint = match (strtolower($fence[2])) {
+            '' => null,
+            'php' => 'php',
+            'js', 'javascript' => 'javascript',
+            default => 'unsupported',
+        };
+        if ($hint === 'unsupported') {
+            return InconclusiveCode('unsupported_language', 'Supported languages are PHP and browser JavaScript.');
+        }
 
-    $result = Foolness($data,  $density);
-    $result += FoolnessOthers($data,  $density);
-    $result += Foolname($data,  $density);
-    $result += FoolnameRev($data,  $density);
-    $result += FoolnameDec($data,  $density);
-    $result += Signature($data,  $density);
-    $result += PerLang($data,  $density);
-    $result += Decoration($data,  $density);
-    $result += DecorationDash($data, $density);
-    usleep(MessureSpaghetti($data));
-    $result += FoolMess($data, $density);
-    $result += HumanLikeNames($data, $density);
-    $result += Mess($data,  $density);
-    $result += MesSTA($data,  $density);
-    $result += MesEn($data,  $density);
-    $result += MessRO($data,  $density);
-    $result += Redundant($data,  $density);
-    $result += SpaceCraft($data,  $density);
-    $result += Twist($data,  $density);
-
-    $finalMessuerment = $result * ADJUSTMENT;
-
-    if (ceil($finalMessuerment) >= 100) {
-        echo json_encode(array("analyze_result" => GenerateResultMessage(100), "analyze_score" => "100/100"));
-        exit;
+        $lineOffset = substr_count($fence[1], "\n") + 1;
+        $source = $fence[3];
     }
 
-    if (ceil($finalMessuerment) <= 0) {
-        echo json_encode(array("analyze_result" => GenerateResultMessage(0), "analyze_score" => "0/100"));
-        exit;
+    if (trim($source) === '') {
+        return InconclusiveCode('invalid_input', 'Submit PHP or browser JavaScript code to analyze.');
     }
 
+    $tagged = (bool) preg_match('/\A\s*<\?(?:php\b|=)/i', $source);
+    $php = null;
+    if ($hint !== 'javascript') {
+        try {
+            $php = TokenizePhp($source, $tagged);
+        } catch (ParseError) {
+            if ($tagged || $hint === 'php') {
+                return InconclusiveCode('unrecognized_code', 'The PHP snippet could not be parsed.', 'php');
+            }
+        }
+    }
 
-    echo json_encode(array("analyze_result" => GenerateResultMessage($finalMessuerment), "analyze_score" => $finalMessuerment . "/100"));
-    exit;
+    if ($php !== null && ($tagged || $hint === 'php')) {
+        $language = 'php';
+        $code = $php;
+    } else {
+        $offset = 0;
+        $line = 1;
+        $javascript = TokenizeJavaScript($source, $offset, $line);
+        [$browser, $node] = $javascript === null ? [false, false] : BrowserJavaScriptMarkers($javascript['tokens']);
+
+        $phpOnly = $php['php_only'] ?? false;
+        if ($node && ($browser || !$phpOnly)) {
+            return InconclusiveCode('unsupported_environment', 'Submit JavaScript intended to run in the browser.', 'javascript');
+        }
+        if ($phpOnly) {
+            $language = 'php';
+            $code = $php;
+        } elseif ($browser) {
+            $language = 'javascript';
+            $code = $javascript;
+        } elseif ($hint === null && $php !== null && HasPhpVariableAssignment($php['tokens'])) {
+            $language = 'php';
+            $code = $php;
+        } else {
+            return InconclusiveCode('unrecognized_code', 'No supported code was recognized. Submit a complete PHP or browser JavaScript snippet.', $hint);
+        }
+    }
+
+    if (count($code['tokens']) < AI_BUSTER_MIN_TOKENS) {
+        return InconclusiveCode('insufficient_code', 'The snippet is too short to assess.', $language);
+    }
+
+    $evidence = CodeEvidence($code['comments'], $lineOffset);
+    if ($evidence === []) {
+        return InconclusiveCode('no_signals', 'The snippet contains too little evidence to assess AI involvement.', $language);
+    }
+
+    $score = min(100, array_sum(array_column($evidence, 'points')));
+    $message = $score >= AI_BUSTER_ELEVATED_SCORE
+        ? 'The snippet contains elevated AI-generation signals.'
+        : 'The snippet contains limited AI-generation signals.';
+
+    return [
+        'analyze_result' => $message,
+        'analyze_score' => $score . '/100',
+        'status' => 'analyzed',
+        'language' => $language,
+        'reason' => null,
+        'evidence' => $evidence,
+    ];
 }
